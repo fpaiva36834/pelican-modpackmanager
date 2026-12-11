@@ -3,6 +3,7 @@
 namespace Cosmii02\ModpackManager\Services;
 
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -42,6 +43,9 @@ class CurseForgeService
         'hardcore'    => 4479,
     ];
 
+    /** Backoff between attempts (ms); total worst-case wait ≈ 4.6 s. */
+    private const RETRY_DELAYS_MS = [400, 1200, 3000];
+
     private PendingRequest $client;
 
     public static function isConfigured(): bool
@@ -61,7 +65,31 @@ class CurseForgeService
             'x-api-key'    => $apiKey,
             'Content-Type' => 'application/json',
             'Accept'       => 'application/json',
-        ])->baseUrl(self::BASE_URL)->timeout(30);
+            'User-Agent'   => 'pelican-modpack-manager/1.7.5 (+https://github.com/cosmii02/pelican-modpackmanager)',
+        ])->baseUrl(self::BASE_URL)->timeout(30)
+            // CurseForge's API intermittently answers valid requests with
+            // "403 Forbidden: API Key missing or invalid" (most often on
+            // /mods/search), and the very same request succeeds a few seconds
+            // later. Retry those, rate limits and transient server errors with
+            // a short backoff; after the last attempt the failed
+            // response is returned (not thrown) so callers keep handling it.
+            ->retry(
+                count(self::RETRY_DELAYS_MS) + 1,
+                fn (int $attempt) => self::RETRY_DELAYS_MS[$attempt - 1] ?? 3000,
+                fn (Throwable $e) => self::isRetryable($e),
+                false
+            );
+    }
+
+    private static function isRetryable(Throwable $e): bool
+    {
+        if ($e instanceof RequestException) {
+            $status = $e->response->status();
+
+            return $status === 403 || $status === 429 || $status >= 500;
+        }
+
+        return false;
     }
 
     /**
