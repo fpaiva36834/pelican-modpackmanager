@@ -8,6 +8,7 @@ use App\Models\Egg;
 use App\Models\EggVariable;
 use App\Models\Server;
 use App\Models\ServerVariable;
+use App\Repositories\Daemon\DaemonServerRepository;
 use App\Services\Backups\DeleteBackupService;
 use App\Services\Backups\InitiateBackupService;
 use App\Services\Eggs\EggChangerService;
@@ -90,6 +91,8 @@ class ModpackInstallService
         $this->stagedKeepEntries = [];
 
         try {
+            $this->ensureInstallNotDismissed($record);
+            $this->ensureServerStopped($record, $server);
             $this->ensureInstallNotDismissed($record);
             $this->stepDeleteSelectedBackups($record, $options);
             $this->ensureInstallNotDismissed($record);
@@ -201,6 +204,57 @@ class ModpackInstallService
 
             return $plan;
         }
+    }
+
+    /**
+     * Files and worlds must not be replaced while the server is running: the
+     * game keeps writing to them (deleting an active world fails with a Wings
+     * 500) and the old pack would still be loaded in memory. Stop the server
+     * first, and kill it if it does not stop in time.
+     */
+    private function ensureServerStopped(ModpackInstall $record, Server $server): void
+    {
+        $daemon = app(DaemonServerRepository::class)->setServer($server);
+        $state  = function () use ($daemon): string {
+            try {
+                $value = $daemon->getDetails()['state'] ?? '';
+
+                return strtolower((string) ($value instanceof \BackedEnum ? $value->value : $value));
+            } catch (Throwable) {
+                return '';
+            }
+        };
+        $isStopped = fn (string $s): bool => in_array($s, ['offline', 'exited', 'created', 'dead', 'missing', ''], true);
+
+        if ($isStopped($state())) {
+            return;
+        }
+
+        $record->appendLog('Server is running — stopping it before installing…');
+        foreach (['stop' => 90, 'kill' => 20] as $action => $timeout) {
+            try {
+                $daemon->power($action);
+            } catch (Throwable $e) {
+                $record->appendLog("  Could not send '{$action}': " . $e->getMessage());
+            }
+
+            $deadline = time() + $timeout;
+            while (time() < $deadline) {
+                $this->ensureInstallNotDismissed($record);
+                sleep(3);
+                if ($isStopped($state())) {
+                    $record->appendLog($action === 'stop' ? '  Server stopped.' : '  Server killed.');
+
+                    return;
+                }
+            }
+
+            if ($action === 'stop') {
+                $record->appendLog("  Server did not stop within {$timeout}s — killing it.");
+            }
+        }
+
+        throw new RuntimeException('The server is still running and could not be stopped. Stop it manually and try again.');
     }
 
     /** Stop work as soon as an install has been cancelled or superseded. */
