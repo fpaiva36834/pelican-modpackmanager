@@ -3173,12 +3173,52 @@ SCRIPT;
         $record->appendLog('  Prepared ' . count($downloads) . ' downloads for Wings' . ($breakdown ? " ({$breakdown})" : '') . '…');
         $this->pullFilesThrottled($record, $downloads);
 
+        // Client packs don't ship a server.properties, so pack-specific world
+        // settings are lost. Skyblock Builder packs need their world type set
+        // before the first start, otherwise a normal Overworld is generated.
+        foreach ($downloads as $d) {
+            if (preg_match('/^skyblockbuilder[-_]/i', (string) ($d['name'] ?? ''))) {
+                $this->ensureSkyblockBuilderLevelType($record);
+                break;
+            }
+        }
+
         $note = "Assembled from a CurseForge CLIENT pack by Modpack Manager.\n"
               . "Minecraft version: {$mcVer}\nMod loader: {$loader}\n\n"
               . "Modpack Manager will try to switch this server to a matching loader egg\n"
               . "and reinstall so the loader server is installed automatically. If that\n"
               . "step is skipped (no matching egg), set your loader to the version above.\n";
         try { $this->fileRepo->putContent('/modpack-manager-README.txt', $note); } catch (Throwable) {}
+    }
+
+    /**
+     * Skyblock Builder only creates its islands on worlds generated with the
+     * "skyblockbuilder:skyblock" level type. Server packs ship a server.properties
+     * with that line; a server built from the client pack has none.
+     */
+    private function ensureSkyblockBuilderLevelType(ModpackInstall $record): void
+    {
+        try {
+            $current = (string) $this->fileRepo->getContent('/server.properties', 5 * 1024 * 1024);
+        } catch (Throwable) {
+            $current = '';
+        }
+
+        $levelType = $this->parseServerProperties($current)['level-type'] ?? '';
+        if (str_starts_with(str_replace('\\', '', $levelType), 'skyblockbuilder:')) {
+            return;
+        }
+
+        try {
+            $this->fileRepo->putContent(
+                '/server.properties',
+                $this->setServerProperty($current, 'level-type', 'skyblockbuilder\\:skyblock')
+            );
+            $record->appendLog('  Skyblock Builder detected — set level-type=skyblockbuilder:skyblock so the skyblock world is generated.');
+            $record->appendLog('  NOTE: the level type only applies to newly created worlds; delete an existing world to regenerate it.');
+        } catch (Throwable $e) {
+            $record->appendLog('  WARNING: could not set level-type for Skyblock Builder: ' . $e->getMessage());
+        }
     }
 
     private function assembleModrinth(ModpackInstall $record): void
