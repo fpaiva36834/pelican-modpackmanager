@@ -20,6 +20,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use RuntimeException;
 use Throwable;
 
@@ -105,9 +106,7 @@ class ModpackInstallService
             $this->ensureInstallNotDismissed($record);
 
             if (!empty($plan['archiveUrl'])) {
-                $this->stepDownload($record, $plan['archiveUrl']);
-                $this->ensureInstallNotDismissed($record);
-                $this->stepExtract($record);
+                $plan = $this->downloadAndExtractWithFallback($record, $plan);
                 $plan = $this->rerouteFtbInstallerPack($record, $plan);
             } else {
                 // FTB/ATLauncher ship a file list, not a single archive.
@@ -152,6 +151,55 @@ class ModpackInstallService
             $record->appendLog('FATAL: ' . $e->getMessage());
 
             throw $e;
+        }
+    }
+
+    /**
+     * Download and extract the plan's archive. When a CurseForge *server* pack
+     * can't be extracted (e.g. Wings returns 500 because the archive contains
+     * entry names that aren't valid UTF-8), fall back to building the server
+     * from the client pack the user selected instead of failing the install.
+     */
+    private function downloadAndExtractWithFallback(ModpackInstall $record, array $plan): array
+    {
+        try {
+            $this->stepDownload($record, $plan['archiveUrl']);
+            $this->ensureInstallNotDismissed($record);
+            $this->stepExtract($record);
+
+            return $plan;
+        } catch (InstallCancelledException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            $client = $plan['clientPack'] ?? null;
+            if (($plan['mode'] ?? null) !== 'server_pack' || empty($client)) {
+                throw $e;
+            }
+
+            $record->appendLog('  Server pack could not be installed: ' . Str::limit($e->getMessage(), 200));
+            $record->appendLog('  Falling back to building the server from the client pack…');
+
+            $this->removeExtractStaging();
+            try {
+                $this->fileRepo->deleteFiles('/', [self::ARCHIVE_NAME]);
+            } catch (Throwable) {
+                // Usually already moved into the staging folder.
+            }
+
+            /** @var CurseForgeService $cf */
+            $cf = app(CurseForgeService::class);
+            $plan = array_merge($plan, [
+                'mode'       => 'curseforge_build',
+                'archiveUrl' => $cf->getDownloadUrl((int) $client['mod_id'], (int) $client['file_id']),
+                'clientPack' => null,
+            ]);
+
+            $this->ensureInstallNotDismissed($record);
+            $this->stepDownload($record, $plan['archiveUrl']);
+            $this->ensureInstallNotDismissed($record);
+            $this->stepExtract($record);
+
+            return $plan;
         }
     }
 
@@ -435,7 +483,7 @@ class ModpackInstallService
         if (!empty($file['serverPackFileId'])) {
             $serverPackId = (int) $file['serverPackFileId'];
             $record->appendLog("Official server pack found (file #{$serverPackId}) — using it.");
-            return ['mode' => 'server_pack', 'archiveUrl' => $cf->getDownloadUrl($modId, $serverPackId), 'loader' => $cfLoader, 'mc' => $cfMc, 'version' => null];
+            return ['mode' => 'server_pack', 'archiveUrl' => $cf->getDownloadUrl($modId, $serverPackId), 'loader' => $cfLoader, 'mc' => $cfMc, 'version' => null, 'clientPack' => ['mod_id' => $modId, 'file_id' => $fileId]];
         }
 
         if ($serverPack = $cf->findServerPackForFile($modId, $fileId, $file)) {
@@ -449,6 +497,7 @@ class ModpackInstallService
                 'loader'     => $cfLoader ?: $serverLoader,
                 'mc'         => $cfMc ?: $serverMc,
                 'version'    => null,
+                'clientPack' => ['mod_id' => $modId, 'file_id' => $fileId],
             ];
         }
 
