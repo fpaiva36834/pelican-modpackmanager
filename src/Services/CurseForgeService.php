@@ -43,8 +43,13 @@ class CurseForgeService
         'hardcore'    => 4479,
     ];
 
-    /** Backoff between attempts (ms); total worst-case wait ≈ 4.6 s. */
-    private const RETRY_DELAYS_MS = [400, 1200, 3000];
+    /**
+     * Backoff between attempts (ms). Interactive page requests keep it short
+     * (≈ 4.6 s worst case); queued install jobs can afford to wait longer
+     * (≈ 27 s worst case) rather than aborting a whole modpack install.
+     */
+    private const RETRY_DELAYS_MS       = [400, 1200, 3000];
+    private const RETRY_DELAYS_MS_QUEUE = [1000, 3000, 8000, 15000];
 
     private PendingRequest $client;
 
@@ -74,11 +79,17 @@ class CurseForgeService
             // a short backoff; after the last attempt the failed
             // response is returned (not thrown) so callers keep handling it.
             ->retry(
-                count(self::RETRY_DELAYS_MS) + 1,
-                fn (int $attempt) => self::RETRY_DELAYS_MS[$attempt - 1] ?? 3000,
+                count(self::retryDelays()) + 1,
+                fn (int $attempt) => self::retryDelays()[$attempt - 1] ?? 3000,
                 fn (Throwable $e) => self::isRetryable($e),
                 false
             );
+    }
+
+    /** @return int[] */
+    private static function retryDelays(): array
+    {
+        return app()->runningInConsole() ? self::RETRY_DELAYS_MS_QUEUE : self::RETRY_DELAYS_MS;
     }
 
     private static function isRetryable(Throwable $e): bool
