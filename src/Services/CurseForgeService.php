@@ -611,7 +611,7 @@ class CurseForgeService
      * assembling a server pack from a client-pack manifest).
      *
      * @param int[] $fileIds
-     * @return array<int, array{url:?string, name:?string}>  keyed by fileId
+     * @return array<int, array{url:?string, name:?string, size:?int, clientOnly:bool}>  keyed by fileId
      */
     public function getFilesByIds(array $fileIds): array
     {
@@ -642,6 +642,10 @@ class CurseForgeService
                         'url'  => $url,
                         'name' => $name,
                         'size' => isset($f['fileLength']) ? (int) $f['fileLength'] : null,
+                        // CurseForge tags each file's environment in gameVersions;
+                        // "Client" without "Server" marks a client-only file.
+                        'clientOnly' => in_array('Client', $f['gameVersions'] ?? [], true)
+                            && !in_array('Server', $f['gameVersions'] ?? [], true),
                     ];
                 }
             }

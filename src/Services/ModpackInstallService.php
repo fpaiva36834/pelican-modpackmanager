@@ -3127,10 +3127,19 @@ SCRIPT;
         $downloads   = [];
         $createdDirs  = ['/mods' => true];
         $folderCounts = [];
+        $skippedClient = [];
         foreach ($manifest['files'] as $f) {
             $fid  = (int) ($f['fileID'] ?? 0);
             $pid  = (int) ($f['projectID'] ?? 0);
             $info = $infos[$fid] ?? null;
+
+            // Client packs ship client-only mods (shaders, HUD/menu tweaks, ...).
+            // Some of them crash a dedicated server on startup by loading client
+            // classes, so skip files CurseForge tags as client-only.
+            if (!empty($info['clientOnly'])) {
+                $skippedClient[] = $info['name'] ?? ('#' . $fid);
+                continue;
+            }
             $url  = $info['url'] ?? null;
             $name = $info['name'] ?? null;
 
@@ -3154,6 +3163,10 @@ SCRIPT;
 
             $downloads[] = ['url' => $url, 'dir' => $remoteDir, 'name' => $name, 'size' => $info['size'] ?? null];
             $folderCounts[$folder] = ($folderCounts[$folder] ?? 0) + 1;
+        }
+
+        if ($skippedClient) {
+            $record->appendLog('  Skipped ' . count($skippedClient) . ' client-only file(s): ' . implode(', ', $skippedClient));
         }
 
         $breakdown = implode(', ', array_map(fn ($d, $n) => "{$n} → {$d}/", array_keys($folderCounts), $folderCounts));
